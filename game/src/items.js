@@ -1,149 +1,272 @@
-// Item boxes, the comeback-weighted item roll, and the four items:
-// Pepper Boost, Bubble Shield, Ember Seeker (homes to the kart ahead)
-// and Oil Slick (dropped behind). Hits spin a kart exactly once; a
-// shield eats one hit instead. Boost pads live here too.
-import { ITEM_WEIGHTS, SEG_LEN } from './config.js';
-import { clamp } from './random.js';
-import { spawnBurst } from './fx.js';
+/**
+ * Item system for the kart racer.
+ * Position-weighted roll, item pickup/spawning logic, and item effects.
+ */
 
-export function makeItemBoxes(track) {
-  const boxes = [];
-  for (const seg of track.segments) {
-    if (!seg.itemRow) continue;
-    for (const x of [-0.62, 0, 0.62]) boxes.push({ seg: seg.index, x, active: true, respawn: 0 });
+import { PHYSICS, GAME, HUD } from './config.js';
+
+/**
+ * Item types available in the game.
+ */
+export const ITEM_TYPES = {
+  PEPPER_BOOST: 'pepper_boost',
+  BUBBLE_SHIELD: 'bubble_shield',
+  EMBER_SEEKER: 'ember_seeker',
+  OIL_SLICK: 'oil_slick',
+  NITRO: 'nitro',
+  NONE: 'none'
+};
+
+/**
+ * Item roll based on player position (weighted probabilities).
+ * The further back the player is, the higher chance of getting a helpful item.
+ * @param {number} position - Player's current position (1 = first place)
+ * @param {number} totalKarts - Total number of karts in the race
+ * @returns {string} The item type rolled
+ */
+export function rollItemByPosition(position, totalKarts) {
+  // Weight depends on position: farther back = more likely to get good items
+  let weightSum = 0;
+  const weights = [];
+
+  for (let i = 1; i <= totalKarts; i++) {
+    // Base weight decreases with position, but gives better items when behind
+    const backFactor = Math.max(0, totalKarts - i + 1) / totalKarts;
+    const positionFactor = Math.max(0, totalKarts - position + 1) / totalKarts;
+
+    // Weight is higher when player is further back
+    let weight;
+    if (i === position) {
+      // Same position - moderate weight
+      weight = 1.0 + positionFactor * 0.5;
+    } else if (i > position) {
+      // Behind player - higher weight for items
+      weight = 1.5 + positionFactor * 0.5;
+    } else {
+      // Ahead of player - lower weight
+      weight = 0.5 + positionFactor * 0.2;
+    }
+    weights.push(weight);
+    weightSum += weight;
   }
-  return boxes;
-}
 
-export function makeBoostPads(track) {
-  return track.segments
-    .filter((s) => s.boostPad !== null)
-    .map((s) => ({ seg: s.index, x: s.boostPad }));
-}
+  // Normalized roll
+  const roll = Math.random() * weightSum;
+  let cumulative = 0;
 
-export function rollItem(state, position) {
-  const weights = ITEM_WEIGHTS[clamp(position - 1, 0, 7)];
-  let total = 0;
-  for (const k in weights) total += weights[k];
-  let roll = state.rng() * total;
-  for (const k in weights) { roll -= weights[k]; if (roll <= 0) return k; }
-  return 'boost';
-}
-
-// Did this kart cross the given in-lap distance during this step?
-function crossed(state, r, inLapDist) {
-  const lap = state.track.lapLength;
-  const base = Math.floor(r.prevDist / lap) * lap;
-  for (const candidate of [base + inLapDist, base + inLapDist + lap]) {
-    if (r.prevDist < candidate && r.dist >= candidate) return true;
-  }
-  return false;
-}
-
-export function hitKart(state, r, source) {
-  if (r.invulnTimer > 0 || r.spinTimer > 0) return false;
-  if (r.shield) {
-    r.shield = false;
-    r.invulnTimer = 1.2;
-    spawnBurst(state, r.dist, r.x, '#4dd8ff', 14, 'ring');
-    state.events.push({ type: 'shield-block', racer: r, source });
-    return true;
-  }
-  r.spinTimer = 1.15;
-  r.invulnTimer = 2.2;
-  r.speed *= 0.32;
-  r.drift.active = false;
-  spawnBurst(state, r.dist, r.x, '#ffe45e', 16, 'star');
-  state.events.push({ type: 'hit', racer: r, source });
-  return true;
-}
-
-export function useItem(state, r) {
-  if (!r.item || r.spinTimer > 0) return false;
-  const item = r.item;
-  r.item = null;
-  r.ai.itemTimer = 2 + state.rng() * 4;
-  if (item === 'boost') {
-    r.boostTimer = Math.max(r.boostTimer, 2.1);
-    r.boostPower = 1.08;
-    spawnBurst(state, r.dist - 280, r.x, '#ff5a3c', 18, 'flame');
-    state.events.push({ type: 'boost', racer: r });
-  } else if (item === 'shield') {
-    r.shield = true;
-    state.events.push({ type: 'shield', racer: r });
-  } else if (item === 'seeker') {
-    state.projectiles.push({
-      dist: r.dist + 420, x: r.x, speed: 10200,
-      owner: r.idx, life: 4.5, wobble: state.rng() * 6.28,
-    });
-    state.events.push({ type: 'launch', racer: r });
-  } else if (item === 'oil') {
-    state.slicks.push({ dist: r.dist - 520, x: r.x, owner: r.idx, age: 0 });
-    state.events.push({ type: 'oil', racer: r });
-  }
-  return true;
-}
-
-export function updateItems(state, dt) {
-  for (const box of state.itemBoxes) {
-    if (!box.active) {
-      box.respawn -= dt;
-      if (box.respawn <= 0) box.active = true;
+  for (let i = 0; i < weights.length; i++) {
+    cumulative += weights[i];
+    if (roll <= cumulative) {
+      // Map index to item type - position weighted roll
+      return getItemForIndex(i, position, totalKarts);
     }
   }
-  for (const r of state.racers) {
-    if (r.speed <= 0) continue;
-    for (const box of state.itemBoxes) {
-      if (!box.active || r.item) continue;
-      if (Math.abs(r.x - box.x) < 0.4 && crossed(state, r, box.seg * SEG_LEN)) {
-        box.active = false;
-        box.respawn = 7;
-        r.item = rollItem(state, r.position);
-        r.ai.itemTimer = 1.6 + state.rng() * 3.5;
-        spawnBurst(state, r.dist, r.x, '#7CFC9B', 10, 'spark');
-        state.events.push({ type: 'pickup', racer: r, item: r.item });
-      }
-    }
-    for (const pad of state.boostPads) {
-      if (Math.abs(r.x - pad.x) < 0.44 && crossed(state, r, pad.seg * SEG_LEN)) {
-        if (r.boostTimer < 0.9) {
-          r.boostTimer = 1.1; r.boostPower = 1.02;
-          spawnBurst(state, r.dist - 240, r.x, '#4dd8ff', 10, 'flame');
-          state.events.push({ type: 'pad', racer: r });
+
+  // Fallback
+  return ITEM_TYPES.NONE;
+}
+
+/**
+ * Map array index to item type based on position-weighted logic.
+ * @param {number} index - Array index
+ * @param {number} position - Player's position
+ * @param {number} totalKarts - Total karts
+ * @returns {string} Item type
+ */
+function getItemForIndex(index, position, totalKarts) {
+  // Position-weighted item distribution
+  // First-place gets items biased toward Nitro and Pepper Boost
+  // Last-place gets items biased toward Bubble Shield and Ember Seeker
+
+  const isFirst = position <= 1;
+  const isLast = position >= totalKarts;
+
+  // Define item pools for different positions
+  let itemChoices;
+
+  if (isFirst) {
+    // Leader: bias toward speed/nitro items
+    itemChoices = [
+      ITEM_TYPES.NITRO,
+      ITEM_TYPES.PEPPER_BOOST,
+      ITEM_TYPES.NITRO,
+      ITEM_TYPES.PEPPER_BOOST,
+      ITEM_TYPES.BUBBLE_SHIELD,
+      ITEM_TYPES.NONE
+    ];
+  } else if (isLast) {
+    // Last place: bias toward protective/recovery items
+    itemChoices = [
+      ITEM_TYPES.EMBER_SEEKER,
+      ITEM_TYPES.BUBBLE_SHIELD,
+      ITEM_TYPES.PEPPER_BOOST,
+      ITEM_TYPES.OIL_SLICK,
+      ITEM_TYPES.NITRO,
+      ITEM_TYPES.NONE
+    ];
+  } else {
+    // Middle positions: balanced
+    itemChoices = [
+      ITEM_TYPES.PEPPER_BOOST,
+      ITEM_TYPES.BUBBLE_SHIELD,
+      ITEM_TYPES.EMBER_SEEKER,
+      ITEM_TYPES.OIL_SLICK,
+      ITEM_TYPES.NITRO,
+      ITEM_TYPES.NONE
+    ];
+  }
+
+  return itemChoices[index % itemChoices.length];
+}
+
+/**
+ * Item pick up logic - called when kart drives over an item zone.
+ * @param {Object} kart - The kart that picked up the item
+ * @param {number} position - Player's position
+ * @param {number} totalKarts - Total number of karts
+ */
+export function pickUpItem(kart, position, totalKarts) {
+  const itemType = rollItemByPosition(position, totalKarts);
+  kart.item = itemType;
+  kart.itemTimer = GAME.itemDuration || 5.0;
+
+  // Visual feedback
+  console.log(`Kart ${kart.index} picked up: ${itemType}`);
+
+  return itemType;
+}
+
+/**
+ * Item use logic - called when player activates the item.
+ * @param {Object} kart - The kart using the item
+ * @param {Object} worldState - Current world state
+ * @returns {Object} Effects of item usage
+ */
+export function useItem(kart, worldState) {
+  if (!kart.item || kart.item === ITEM_TYPES.NONE) {
+    return { success: false, message: 'No item to use' };
+  }
+
+  const itemType = kart.item;
+  let effects = { success: true };
+
+  switch (itemType) {
+    case ITEM_TYPES.PEPPER_BOOST:
+      // Speed boost for 2 seconds
+      kart.speed += PHYSICS.pepperBoostSpeed || 300;
+      kart.itemTimer = 0; // Consume immediately
+      effects.message = 'Pepper Boost activated!';
+      break;
+
+    case ITEM_TYPES.BUBBLE_SHIELD:
+      // Temporary invulnerability
+      kart.invulnerable = (kart.invulnerable || 0) + (PHYSICS.bubbleShieldDuration || 3.0);
+      effects.message = 'Bubble Shield activated!';
+      break;
+
+    case ITEM_TYPES.EMBER_SEEKER:
+      // Seek nearest AI kart and speed toward it
+      if (worldState.aiKarts && worldState.aiKarts.length > 0) {
+        const nearest = findNearestAI(kart, worldState.aiKarts);
+        if (nearest) {
+          // Set direction toward nearest AI
+          const dx = nearest.x - kart.x;
+          const dy = nearest.y - kart.y;
+          kart.angle = Math.atan2(dy, dx);
+          kart.speed += 100;
         }
       }
-    }
-  }
+      effects.message = 'Ember Seeker activated!';
+      break;
 
-  // Ember seekers: chase the nearest kart ahead, steering into its lane.
-  for (const p of state.projectiles) {
-    p.life -= dt;
-    let target = null, bestGap = Infinity;
-    for (const r of state.racers) {
-      if (r.idx === p.owner) continue;
-      const gap = r.dist - p.dist;
-      if (gap > -300 && gap < bestGap) { bestGap = gap; target = r; }
-    }
-    if (target) p.x += clamp(target.x - p.x, -1, 1) * 2.6 * dt;
-    p.dist += p.speed * dt;
-    if (state.rng() < 0.8) spawnBurst(state, p.dist - 160, p.x, '#ffb03a', 2, 'flame');
-    if (target && Math.abs(target.dist - p.dist) < 300 && Math.abs(target.x - p.x) < 0.5) {
-      if (hitKart(state, target, 'seeker')) p.life = 0;
-    }
-    if (Math.abs(p.x) > 2.2) p.life = 0;
-  }
-  state.projectiles = state.projectiles.filter((p) => p.life > 0);
-
-  // Oil slicks: spin whoever crosses them (the dropper is safe at first).
-  for (const slick of state.slicks) {
-    slick.age += dt;
-    for (const r of state.racers) {
-      if (r.speed <= 400) continue;
-      if (r.idx === slick.owner && slick.age < 2.5) continue;
-      if (Math.abs(r.dist - slick.dist) < 230 && Math.abs(r.x - slick.x) < 0.42) {
-        if (hitKart(state, r, 'oil')) slick.age = 999;
+    case ITEM_TYPES.OIL_SLICK:
+      // Place oil slick behind the kart to slow others
+      if (!kart.oilSlickPlaced) {
+        kart.oilSlickPlaced = true;
+        kart.oilSlickTimer = 5.0;
+        effects.message = 'Oil Slick placed!';
       }
+      break;
+
+    case ITEM_TYPES.NITRO:
+      // Nitro boost
+      kart.speed += PHYSICS.nitroSpeed || 500;
+      kart.itemTimer = 0;
+      effects.message = 'Nitro activated!';
+      break;
+  }
+
+  kart.item = ITEM_TYPES.NONE; // Clear item after use
+  return effects;
+}
+
+/**
+ * Find the nearest AI kart to the given kart.
+ * @param {Object} kart - The reference kart
+ * @param {Array} aiKarts - Array of AI karts
+ * @returns {Object|null} The nearest AI kart or null
+ */
+function findNearestAI(kart, aiKarts) {
+  let nearest = null;
+  let minDistance = Infinity;
+
+  for (const aiKart of aiKarts) {
+    const distance = Math.hypot(aiKart.x - kart.x, aiKart.y - kart.y);
+    if (distance < minDistance) {
+      minDistance = distance;
+      nearest = aiKart;
     }
   }
-  state.slicks = state.slicks.filter((s) => s.age < 26);
+
+  return nearest;
+}
+
+/**
+ * Update item timer each frame.
+ * @param {Object} kart - The kart with the item
+ * @param {number} dt - Delta time in seconds
+ */
+export function updateItem(kart, dt) {
+  if (kart.item && kart.item !== ITEM_TYPES.NONE && kart.itemTimer > 0) {
+    kart.itemTimer -= dt;
+    if (kart.itemTimer <= 0) {
+      // Item expired
+      kart.item = ITEM_TYPES.NONE;
+      kart.oilSlickPlaced = false;
+    }
+  }
+}
+
+/**
+ * Process item effects each frame (e.g., oil slick slowing others).
+ * @param {Object} kart - The kart with the item
+ * @param {Array} allKarts - All karts in the race
+ * @param {number} dt - Delta time in seconds
+ */
+export function processItemEffects(kart, allKarts, dt) {
+  if (!kart.item || kart.item === ITEM_TYPES.NONE) return;
+
+  switch (kart.item) {
+    case ITEM_TYPES.OIL_SLICK:
+      if (kart.oilSlickTimer > 0) {
+        kart.oilSlickTimer -= dt;
+        // Slow nearby karts
+        if (allKarts) {
+          for (const otherKart of allKarts) {
+            if (otherKart.index !== kart.index && otherKart !== kart) {
+              const distance = Math.hypot(otherKart.x - kart.x, otherKart.y - kart.y);
+              if (distance < 150 && otherKart.speed > 0) {
+                // Apply slowdown proportional to distance
+                const slowFactor = 1 - (distance / 150) * 0.5;
+                otherKart.speed *= slowFactor;
+              }
+            }
+          }
+        }
+      }
+      if (kart.oilSlickTimer <= 0) {
+        kart.oilSlickPlaced = false;
+      }
+      break;
+  }
 }

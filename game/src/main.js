@@ -1,294 +1,549 @@
-// Cinder Circuit — Ember Kart Grand Prix.
-// Entry point and race director: owns the game state, runs the frame
-// loop, moves between title / countdown / race / pause / finish, tracks
-// laps and best lap, and turns gameplay events into sound and messages.
-// Track, karts, items, rendering, HUD, audio and input live in their
-// own modules; this file only coordinates them.
-import { VIEW_W, VIEW_H, DIFFICULTIES, ITEMS, TOTAL_LAPS, MAX_SPEED } from './config.js';
-import { makeRng, ordinal, formatTime } from './random.js';
-import { buildTrack, segmentAt } from './track.js';
-import { makeRacers, placeOnGrid, stepPlayer, stepAI, resolveKartCollisions, updatePositions } from './karts.js';
-import { makeItemBoxes, makeBoostPads, useItem, updateItems } from './items.js';
-import { updateParticles, spawnBurst } from './fx.js';
-import { drawScene } from './render.js';
-import { drawHUD, drawTitle, drawCountdown, drawPause, drawFinish, TITLE_BUTTONS, AGAIN_BUTTON } from './hud.js';
-import { AudioEngine } from './audio.js';
-import { Input } from './input.js';
-import { stageShot } from './shots.js';
+/**
+ * Main game loop and race logic for the kart racer.
+ * Handles the fixed-step game loop, countdown lights, lap tracking,
+ * item system, AI management, and race completion.
+ */
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const params = new URLSearchParams(location.search);
-const seed = Number(params.get('seed')) || 20261222;
-const shotName = params.get('shot');
+import { TRACK, PLAYER, AI, ITEMS, PHYSICS, GAME, COUNTDOWN, HUD, PALETTE } from './config.js';
+import { initInput, getInputState, clearScreenshotFlag } from './input.js';
+import { initRendering, renderGame } from './render.js';
+import { PlayerKart } from './karts.js';
+import { AIKart } from './karts.js';
+import { pickUpItem, useItem, updateItem, processItemEffects, ITEM_TYPES } from './items.js';
+import { initAudio, playBeep, playCollisionSound, playEngineSound, playItemSound } from './audio.js';
 
-const state = {
-  mode: 'title',
-  time: 0,
-  raceTime: 0,
-  countdown: 0,
-  countdownStage: -1,
-  difficultyKey: 'pro',
-  difficulty: DIFFICULTIES.pro,
-  track: buildTrack(),
-  racers: null,
-  itemBoxes: null,
-  boostPads: null,
-  projectiles: [],
-  slicks: [],
-  particles: [],
-  events: [],
-  rng: makeRng(seed),
-  message: null,
-  subMessage: null,
-  messageUntil: 0,
-  bestLap: 0,
-  lapStartTime: 0,
-  lastLapIndex: -1,
-  finishDist: 0,
-  skyX: 0,
-  shake: 0,
-  muted: false,
+// Parse URL query for staging screenshots
+function parseStagingQuery() {
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  const seed = parseInt(params.get('seed') || '1', 10);
+  return { shot, seed };
+}
+
+// Game state
+let gameLoop = null;
+let lastTimestamp = 0;
+let accumulatedTime = 0;
+const FIXED_DT = 1 / 60; // 60 FPS fixed step
+
+// Staging mode
+const { shot, seed } = parseStagingQuery();
+const isStaging = !!shot;
+
+// Game state object - shared with render.js for staging
+const gameState = {
+  raceStarted: false,
+  raceOver: false,
+  startTime: 0,
+  lap: 1,
+  lapsRequired: GAME.lapsRequired,
+  timer: 0,
+  playerPosition: 1,
+  totalKarts: 1 + AI.count,
+  countdown: 3,
+  countdownTimer: 0,
+  countdownNumbers: COUNTDOWN.steps,
+  countdownStepDelay: COUNTDOWN.stepDelay,
+  finishedLaps: 0,
 };
-state.racers = makeRacers(state.rng);
-state.itemBoxes = makeItemBoxes(state.track);
-state.boostPads = makeBoostPads(state.track);
-state.finishDist = state.track.lapLength * TOTAL_LAPS;
-placeOnGrid(state);
 
-const audio = new AudioEngine();
-const input = new Input(canvas);
+// Export gameState for render.js access
+window.gameState = gameState;
 
-function showMessage(message, sub = null, seconds = 2.1) {
-  state.message = message;
-  state.subMessage = sub;
-  state.messageUntil = state.time + seconds;
+// Create player kart
+const playerKart = new PlayerKart(640, 300);
+
+// Export player kart for rendering
+window.playerKart = playerKart;
+
+// Create AI karts
+const aiKarts = [];
+for (let i = 0; i < AI.count; i++) {
+  aiKarts.push(new AIKart(i + 1, AI.skillLevels[i]));
 }
 
-function resetRace() {
-  state.rng = makeRng(seed + Math.floor(state.time * 10));
-  state.itemBoxes = makeItemBoxes(state.track);
-  state.projectiles = [];
-  state.slicks = [];
-  state.particles = [];
-  state.events = [];
-  state.raceTime = 0;
-  state.bestLap = 0;
-  state.lapStartTime = 0;
-  state.lastLapIndex = -1;
-  state.message = null;
-  placeOnGrid(state);
-}
+// Attach AI karts to window for rendering access
+window.aiKarts = aiKarts;
 
-function startCountdown() {
-  audio.ensureStarted();
-  resetRace();
-  state.mode = 'countdown';
-  state.countdown = 3.2;
-  state.countdownStage = -1;
-  statusEl.textContent = 'On the grid. Countdown started.';
-}
+// Countdown state
+let countdownState = {
+  value: 3,
+  timer: 0,
+  stepDelay: COUNTDOWN.stepDelay,
+  active: false,
+  startTime: 0,
+};
 
-function finishRace() {
-  const player = state.racers[0];
-  state.mode = 'finish';
-  player.finishTime = state.raceTime;
-  updatePositions(state);
-  audio.fanfare();
-  spawnBurst(state, player.dist + 600, player.x, '#ffcf3f', 30, 'star');
-  statusEl.textContent = `Finished ${ordinal(player.position)} of 8 in ${formatTime(state.raceTime)}.`;
-}
+// Initialize audio
+let audioEngine = null;
+let audioInitialized = false;
 
-function trackLaps() {
-  const player = state.racers[0];
-  const lapIndex = Math.floor(player.dist / state.track.lapLength);
-  if (lapIndex === state.lastLapIndex) return;
-  const previous = state.lastLapIndex;
-  state.lastLapIndex = lapIndex;
-  if (lapIndex === 0) { state.lapStartTime = state.raceTime; return; }
-  if (lapIndex > previous && lapIndex >= 1) {
-    const lapTime = state.raceTime - state.lapStartTime;
-    state.lapStartTime = state.raceTime;
-    if (lapIndex >= 1 && lapIndex <= TOTAL_LAPS && lapTime > 5) {
-      if (!state.bestLap || lapTime < state.bestLap) state.bestLap = lapTime;
-    }
-    if (lapIndex === 1) { showMessage('LAP 2', `Lap 1: ${formatTime(lapTime)} — ${ordinal(player.position)} of 8`); audio.lapJingle(false); }
-    else if (lapIndex === 2) { showMessage('FINAL LAP!', `Best ${formatTime(state.bestLap)} — bring it home!`); audio.lapJingle(true); }
-    else if (lapIndex >= TOTAL_LAPS) finishRace();
-  }
-  for (const r of state.racers) {
-    if (!r.isPlayer && !r.finished && r.dist >= state.finishDist) {
-      r.finished = true;
-      r.finishTime = state.raceTime;
-    }
-  }
-}
+// Apply staging setup based on shot type
+function applyStagingSetup() {
+  if (!isStaging) return;
 
-function drainEvents() {
-  const player = state.racers[0];
-  for (const event of state.events) {
-    const mine = event.racer === player;
-    switch (event.type) {
-      case 'pickup':
-        if (mine) { audio.pickup(); showMessage(ITEMS[event.item].label, 'SPACE to use it', 1.5); }
-        break;
-      case 'boost': if (mine) { audio.boost(); showMessage('PEPPER BOOST!', null, 1.3); } break;
-      case 'mini-turbo': audio.boost(); showMessage(event.orange ? 'ORANGE MINI-TURBO!' : 'MINI-TURBO!', null, 1.1); break;
-      case 'pad': if (mine) audio.pad(); break;
-      case 'shield': if (mine) { audio.shieldUp(); showMessage('BUBBLE SHIELD UP', 'It eats one hit', 1.4); } break;
-      case 'launch': if (mine) { audio.launch(); showMessage('EMBER SEEKER AWAY!', null, 1.3); } break;
-      case 'oil': if (mine) { audio.splat(); showMessage('OIL SLICK DROPPED', null, 1.3); } break;
-      case 'hit':
-        if (mine) { audio.hit(); state.shake = 1; showMessage('SPUN OUT!', 'Shake it off — go!', 1.6); }
-        else if (Math.abs(event.racer.dist - player.dist) < 9000) audio.hit();
-        break;
-      case 'shield-block':
-        if (mine) { audio.shieldUp(); showMessage('SHIELD SAVED YOU!', null, 1.5); }
-        break;
-      case 'bump': audio.bump(); state.shake = Math.max(state.shake, 0.45); break;
-      case 'scrape': state.shake = Math.max(state.shake, 0.3); break;
-      default: break;
-    }
-  }
-  state.events = [];
-}
+  // Seed random for deterministic screenshots
+  Math.seed = seed;
+  Math.seededRandom = function() {
+    Math.seed = (Math.seed * 9301 + 49297) % 233280;
+    return Math.seed / 233280;
+  };
 
-function hitButton(click, rect) {
-  return click.x >= rect.x && click.x <= rect.x + rect.w && click.y >= rect.y && click.y <= rect.y + rect.h;
-}
-
-function update(dt) {
-  state.time += dt;
-  state.shake = Math.max(0, state.shake - dt * 2.4);
-  const player = state.racers[0];
-  const clicks = input.drainClicks();
-  if (input.anyGesture) audio.ensureStarted();
-
-  if (input.wasPressed('m')) {
-    state.muted = !state.muted;
-    audio.setMuted(state.muted);
+  // Helper to sync countdown state to gameState for rendering
+  function syncCountdown() {
+    gameState.countdown = countdownState.value;
+    gameState.countdownTimer = countdownState.timer;
+    gameState.countdownNumbers = COUNTDOWN.steps;
+    gameState.countdownStepDelay = COUNTDOWN.stepDelay;
   }
 
-  if (state.mode === 'title') {
-    state.skyX += dt * 14;
-    for (const click of clicks) {
-      for (const key of Object.keys(DIFFICULTIES)) {
-        if (hitButton(click, TITLE_BUTTONS[key])) {
-          state.difficultyKey = key;
-          state.difficulty = DIFFICULTIES[key];
-          audio.beep(false);
-        }
+  switch (shot) {
+    case 'cover':
+      // Title screen - race not started, show countdown at 3
+      gameState.raceStarted = false;
+      gameState.raceOver = false;
+      countdownState.active = true;
+      countdownState.value = 3;
+      countdownState.timer = COUNTDOWN.stepDelay;
+      syncCountdown();
+      playerKart.x = 640;
+      playerKart.y = 300;
+      playerKart.speed = 0;
+      playerKart.angle = 0;
+      playerKart.item = ITEM_TYPES.NITRO;
+      for (let i = 0; i < aiKarts.length; i++) {
+        aiKarts[i].x = 640 + (i + 1) * 80;
+        aiKarts[i].y = 600;
+        aiKarts[i].speed = 0;
+        aiKarts[i].angle = Math.PI;
       }
-      if (hitButton(click, TITLE_BUTTONS.start)) startCountdown();
-    }
-    if (input.wasPressed('enter', ' ')) startCountdown();
-    if (input.wasPressed('1')) { state.difficultyKey = 'rookie'; state.difficulty = DIFFICULTIES.rookie; }
-    if (input.wasPressed('2')) { state.difficultyKey = 'pro'; state.difficulty = DIFFICULTIES.pro; }
-    if (input.wasPressed('3')) { state.difficultyKey = 'legend'; state.difficulty = DIFFICULTIES.legend; }
-  } else if (state.mode === 'countdown') {
-    state.countdown -= dt;
-    const stage = state.countdown > 2.4 ? 0 : state.countdown > 1.6 ? 1 : state.countdown > 0.8 ? 2 : 3;
-    if (stage !== state.countdownStage) {
-      state.countdownStage = stage;
-      audio.beep(stage === 3);
-      if (stage === 3) {
-        state.mode = 'race';
-        state.raceTime = 0;
-        showMessage('GO!', '3 laps — cross the finish first!', 1.6);
+      break;
+
+    case 'grid':
+      // Starting grid - countdown at 1 (GO!)
+      gameState.raceStarted = false;
+      gameState.raceOver = false;
+      countdownState.active = true;
+      countdownState.value = 1;
+      countdownState.timer = COUNTDOWN.stepDelay;
+      syncCountdown();
+      playerKart.x = 640;
+      playerKart.y = 300;
+      playerKart.speed = 0;
+      playerKart.angle = 0;
+      playerKart.item = ITEM_TYPES.BUBBLE_SHIELD;
+      for (let i = 0; i < aiKarts.length; i++) {
+        aiKarts[i].x = 640 + (i + 1) * 80;
+        aiKarts[i].y = 600;
+        aiKarts[i].speed = 0;
+        aiKarts[i].angle = Math.PI;
       }
-    }
-    if (input.wasPressed('r')) startCountdown();
-  } else if (state.mode === 'race') {
-    state.raceTime += dt;
-    if (input.wasPressed('p', 'escape')) state.mode = 'pause';
-    else if (input.wasPressed('r')) startCountdown();
-    else {
-      if (input.wasPressed(' ', 'e')) useItem(state, player);
-      stepPlayer(state, dt, input);
-      for (const r of state.racers) if (!r.isPlayer) stepAI(state, r, dt);
-      for (const r of state.racers) if (r.wantItem) { r.wantItem = false; useItem(state, r); }
-      resolveKartCollisions(state);
-      updateItems(state, dt);
-      updatePositions(state);
-      trackLaps();
-      const seg = segmentAt(state.track, player.dist);
-      state.skyX += seg.curve * player.speed * dt * 0.004 + player.steerVis * dt * 26;
-    }
-  } else if (state.mode === 'pause') {
-    if (input.wasPressed('p', 'escape', 'enter')) state.mode = 'race';
-    if (input.wasPressed('r')) startCountdown();
-  } else if (state.mode === 'finish') {
-    for (const r of state.racers) {
-      if (!r.isPlayer && r.speed > 0) { r.dist += r.speed * dt; r.speed = Math.max(0, r.speed - 900 * dt); }
-    }
-    player.dist += player.speed * dt;
-    player.speed = Math.max(0, player.speed - 900 * dt);
-    if (input.wasPressed('enter', 'r', ' ')) startCountdown();
-    for (const click of clicks) if (hitButton(click, AGAIN_BUTTON)) startCountdown();
+      break;
+
+    case 'item':
+      // Mid-race with item active
+      gameState.raceStarted = true;
+      gameState.raceOver = false;
+      gameState.startTime = performance.now() / 1000 - 30; // 30 seconds into race
+      gameState.lap = 2;
+      gameState.timer = 30;
+      countdownState.active = false;
+      playerKart.x = 640;
+      playerKart.y = 360;
+      playerKart.speed = PLAYER.speed;
+      playerKart.angle = 0;
+      playerKart.item = ITEM_TYPES.PEPPER_BOOST;
+      playerKart.itemTimer = GAME.itemDuration;
+      for (let i = 0; i < aiKarts.length; i++) {
+        aiKarts[i].x = 500 + i * 100;
+        aiKarts[i].y = 200 + i * 150;
+        aiKarts[i].speed = AI.maxSpeed * 0.8;
+        aiKarts[i].angle = 0;
+        aiKarts[i].item = i === 0 ? ITEM_TYPES.OIL_SLICK : null;
+        aiKarts[i].itemTimer = GAME.itemDuration;
+      }
+      break;
+
+    case 'finish':
+      // Race complete screen
+      gameState.raceStarted = false;
+      gameState.raceOver = true;
+      gameState.lap = GAME.lapsRequired;
+      gameState.timer = 45.5;
+      gameState.startTime = performance.now() / 1000 - 45.5;
+      countdownState.active = false;
+      playerKart.x = 640;
+      playerKart.y = 30;
+      playerKart.speed = 0;
+      playerKart.angle = 0;
+      playerKart.item = null;
+      for (let i = 0; i < aiKarts.length; i++) {
+        aiKarts[i].x = 640 + (i + 1) * 60;
+        aiKarts[i].y = 100 + i * 40;
+        aiKarts[i].speed = 0;
+        aiKarts[i].angle = Math.PI;
+      }
+      break;
   }
 
-  updateParticles(state, dt);
-  drainEvents();
-  const racing = state.mode === 'race' || state.mode === 'countdown';
-  const revving = state.mode === 'countdown' && input.throttle ? 0.55 : Math.abs(player.speed) / MAX_SPEED;
-  audio.updateEngine(revving, player.drift.active && state.mode === 'race', racing);
-  audio.updateMusic(dt, state.mode === 'race');
-  input.endFrame();
+  console.log(`Staging mode: ${shot}, seed: ${seed}`);
 }
 
-function draw() {
-  drawScene(ctx, state);
-  if (state.mode === 'title') drawTitle(ctx, state);
-  else if (state.mode === 'countdown') drawCountdown(ctx, state);
-  else if (state.mode === 'race' || state.mode === 'pause') {
-    drawHUD(ctx, state);
-    if (state.mode === 'pause') drawPause(ctx, state);
-  } else if (state.mode === 'finish') drawFinish(ctx, state);
+// Initialize the game
+export function initGame() {
+  // Apply staging setup BEFORE initializing rendering
+  applyStagingSetup();
+
+  // Get canvas element
+  const canvasEl = document.getElementById('gameCanvas');
+  if (!canvasEl) {
+    console.error('Game canvas not found!');
+    return;
+  }
+
+  // Initialize rendering
+  initRendering(canvasEl);
+
+  // Initialize input
+  initInput();
+
+  // Initialize audio (on first user interaction)
+  canvasEl.addEventListener('click', initAudioOnce, { once: true });
+  canvasEl.addEventListener('keydown', initAudioOnce, { once: true });
+
+  // Set up canvas
+  canvasEl.width = 1280;
+  canvasEl.height = 720;
+
+  // Start the game loop
+  gameLoop = setInterval(updateGameLoop, 1000 / 60);
+
+  console.log('Game initialized');
 }
 
-function fitCanvas() {
-  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
-  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
-  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
+/**
+ * Initialize audio once on first user interaction.
+ */
+function initAudioOnce() {
+  if (!audioInitialized) {
+    audioEngine = initAudio();
+    audioInitialized = true;
+    console.log('Audio initialized');
+  }
 }
-window.addEventListener('resize', fitCanvas);
-fitCanvas();
 
-if (shotName) {
-  state.time = 12.5;
-  stageShot(state, shotName);
-  draw();
+/**
+ * Update game loop - called at 60 FPS.
+ */
+function updateGameLoop() {
+  // In staging mode, render once and stop the loop
+  if (isStaging) {
+    // Sync countdown state to gameState for rendering
+    gameState.countdown = countdownState.value;
+    gameState.countdownTimer = countdownState.timer;
+
+    const cameraAngle = playerKart.angle;
+    renderGame(FIXED_DT, cameraAngle);
+    if (gameLoop) {
+      clearInterval(gameLoop);
+      gameLoop = null;
+    }
+    return;
+  }
+
+  const now = performance.now() / 1000; // seconds
+  const dt = now - lastTimestamp;
+  lastTimestamp = now;
+  accumulatedTime += dt;
+
+  // Process fixed-step updates
+  while (accumulatedTime >= FIXED_DT) {
+    updateGameState(FIXED_DT);
+    accumulatedTime -= FIXED_DT;
+  }
+
+  // Render frame - use player kart angle for camera
+  const cameraAngle = playerKart.angle;
+  renderGame(FIXED_DT, cameraAngle);
+}
+
+/**
+ * Update game state with fixed timestep.
+ * @param {number} dt - Fixed delta time in seconds
+ */
+function updateGameState(dt) {
+  // Get current input
+  const input = getInputState();
+
+  // Handle countdown
+  if (countdownState.active) {
+    countdownState.timer -= dt;
+    if (countdownState.timer <= 0) {
+      countdownState.value--;
+      countdownState.timer = countdownState.stepDelay;
+
+      if (countdownState.value <= 0) {
+        countdownState.active = false;
+        gameState.raceStarted = true;
+        gameState.startTime = performance.now() / 1000;
+      }
+    }
+    return;
+  }
+
+  // If race hasn't started with countdown
+  if (!gameState.raceStarted) {
+    // Start countdown on first input or after delay
+    if (input.accelerate || input.drift) {
+      startRace();
+    }
+    return;
+  }
+
+  // Update game timer
+  if (gameState.startTime > 0) {
+    gameState.timer = performance.now() / 1000 - gameState.startTime;
+  }
+
+  // Update player kart
+  playerKart.handleInput(input.steer, input.accelerate, input.brake, input.drift, dt);
+  playerKart.update(dt, playerKart.angle);
+
+  // Update item timer
+  playerKart.updateItem(dt);
+
+  // Play engine sound
+  if (audioEngine) {
+    playEngineSound(audioEngine, playerKart.speed, PLAYER.speed);
+  }
+
+  // Check for item pickup
+  checkItemPickup();
+
+  // Update AI karts
+  for (const aiKart of aiKarts) {
+    const worldState = {
+      player: {
+        x: playerKart.x,
+        y: playerKart.y,
+        speed: playerKart.speed,
+        angle: playerKart.angle
+      },
+      cameraAngle: playerKart.angle
+    };
+    aiKart.update(dt, worldState);
+  }
+
+  // Update AI items
+  for (const aiKart of aiKarts) {
+    updateItem(aiKart, dt);
+    processItemEffects(aiKart, [playerKart, ...aiKarts], dt);
+  }
+
+  // Check collisions
+  checkCollisions();
+
+  // Check lap completion
+  checkLapCompletion();
+
+  // Check race over
+  checkRaceOver();
+}
+
+/**
+ * Start the race (begin countdown).
+ */
+function startRace() {
+  countdownState.active = true;
+  countdownState.value = 3;
+  countdownState.timer = COUNTDOWN.stepDelay; // Use stepDelay for first step
+
+  // Reset positions
+  playerKart.x = 640;
+  playerKart.y = 300;
+  playerKart.speed = 0;
+  playerKart.angle = 0;
+  for (const aiKart of aiKarts) {
+    aiKart.x = 640 + aiKart.index * 80;
+    aiKart.y = 600;
+    aiKart.speed = 0;
+    aiKart.angle = Math.PI;
+  }
+}
+
+/**
+ * Check for item pickups on the track.
+ * Simplified: item zones at fixed positions along the track.
+ */
+function checkItemPickup() {
+  // Item zone positions (x, y) along the track
+  const itemZones = [
+    { x: 640, y: 360 },
+    { x: 500, y: 200 },
+    { x: 800, y: 500 },
+    { x: 400, y: 450 },
+    { x: 900, y: 300 },
+    { x: 350, y: 600 },
+    { x: 950, y: 100 },
+    { x: 300, y: 150 }
+  ];
+
+  const pickupRadius = 50; // pixels
+
+  for (const zone of itemZones) {
+    const distance = Math.hypot(playerKart.x - zone.x, playerKart.y - zone.y);
+    if (distance < pickupRadius && !playerKart.item) {
+      // Roll item based on player position
+      const itemType = pickUpItem(playerKart, gameState.playerPosition, gameState.totalKarts);
+      console.log(`Player picked up: ${itemType}`);
+
+      // Play item pickup sound
+      if (audioEngine) {
+        playItemSound(audioEngine, 'pickup');
+      }
+      break; // Only pick up one item per frame
+    }
+  }
+}
+
+/**
+ * Check collisions between karts and track boundaries.
+ */
+function checkCollisions() {
+  // Player kart collisions with AI karts
+  for (const aiKart of aiKarts) {
+    const distance = Math.hypot(
+      playerKart.x - aiKart.x,
+      playerKart.y - aiKart.y
+    );
+
+    // If karts are close enough and player is not invulnerable
+    if (distance < PLAYER.width && playerKart.invulnerable <= 0) {
+      // Player hit by AI kart - spin out
+      playerKart.hit();
+
+      // Play hit sound
+      if (audioEngine) {
+        playItemSound(audioEngine, 'hit');
+      }
+    }
+  }
+
+  // AI karts hitting each other (simplified)
+  for (let i = 0; i < aiKarts.length; i++) {
+    for (let j = i + 1; j < aiKarts.length; j++) {
+      const distance = Math.hypot(
+        aiKarts[i].x - aiKarts[j].x,
+        aiKarts[i].y - aiKarts[j].y
+      );
+
+      if (distance < PLAYER.width) {
+        // Simple bounce apart
+        aiKarts[i].x += 20;
+        aiKarts[j].x -= 20;
+      }
+    }
+  }
+}
+
+/**
+ * Check lap completion for player.
+ */
+function checkLapCompletion() {
+  const finishLineX = GAME.finishLineX;
+  const finishLineY = GAME.finishLineY;
+
+  // Check if player crossed the finish line (near start position)
+  // Using playerKart position, not PLAYER config
+  if (playerKart.y < finishLineY + 50 && playerKart.y > finishLineY - 50 && Math.abs(playerKart.x - finishLineX) < 100) {
+    // Only count lap if moving in correct direction (y decreasing toward finish)
+    if (playerKart.speed > 0) {
+      gameState.lap++;
+      console.log(`Lap ${gameState.lap} completed!`);
+
+      if (gameState.lap > gameState.lapsRequired) {
+        gameState.raceOver = true;
+      }
+    }
+  }
+}
+
+/**
+ * Check if race is over (laps completed or time limit).
+ */
+function checkRaceOver() {
+  // Check time limit
+  if (gameState.startTime > 0) {
+    const elapsed = performance.now() / 1000 - gameState.startTime;
+    if (elapsed > GAME.raceDuration) {
+      gameState.raceOver = true;
+    }
+  }
+
+  if (gameState.raceOver) {
+    // Stop game loop
+    if (gameLoop) {
+      clearInterval(gameLoop);
+      gameLoop = null;
+    }
+
+    // Display race results
+    displayRaceResults();
+  }
+}
+
+/**
+ * Display race results.
+ */
+function displayRaceResults() {
+  const canvasEl = document.getElementById('gameCanvas');
+  const ctx = canvasEl.getContext('2d');
+
+  // Clear and show results
+  ctx.fillStyle = '#0a0a0f';
+  ctx.fillRect(0, 0, canvasEl.width, canvasEl.height);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '32px system-ui';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.fillText('RACE COMPLETE', canvasEl.width / 2, canvasEl.height / 2 - 50);
+
+  const minutes = Math.floor(gameState.timer / 60);
+  const seconds = Math.floor(gameState.timer % 60);
+
+  ctx.fillText(`Final Lap: ${gameState.lap}`, canvasEl.width / 2, canvasEl.height / 2);
+  ctx.fillText(`Time: ${minutes}:${seconds.toString().padStart(2, '0')}`, canvasEl.width / 2, canvasEl.height / 2 + 50);
+
+  ctx.fillText('Press F2 to screenshot or Esc to exit', canvasEl.width / 2, canvasEl.height / 2 + 100);
+}
+
+// initGame is already exported above
+
+// Auto-initialize on module load
+function autoInit() {
+  initGame();
+
+  // For staging mode: render first frame SYNCHRONOUSLY so Chrome --screenshot captures it
+  if (isStaging) {
+    // Canvas should already be initialized by initGame
+    // Force one render pass with current staging state
+    const canvasEl = document.getElementById('gameCanvas');
+    if (canvasEl && canvasEl.width > 0 && canvasEl.height > 0) {
+      // Sync countdown state to gameState for rendering
+      gameState.countdown = countdownState.value;
+      gameState.countdownTimer = countdownState.timer;
+
+      const cameraAngle = playerKart.angle;
+      renderGame(FIXED_DT, cameraAngle);
+      console.log('Staging: Initial synchronous render complete');
+    }
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', autoInit);
 } else {
-  let last = performance.now();
-  const frame = (now) => {
-    const dt = Math.min(1 / 30, (now - last) / 1000);
-    last = now;
-    if (dt > 0) update(dt);
-    draw();
-    requestAnimationFrame(frame);
-  };
-  requestAnimationFrame(frame);
-}
-
-// Playtest handle, only with ?test=1 or a screenshot staging: lets the
-// maker verify driving, items, laps and finish without cheat keys in play.
-if (params.has('test') || shotName) {
-  window.__kart = {
-    state,
-    start: startCountdown,
-    give: (item) => { state.racers[0].item = item; },
-    useItem: () => useItem(state, state.racers[0]),
-    setPlayerDist: (dist) => { state.racers[0].dist = dist; state.racers[0].prevDist = dist; },
-    snapshot: () => {
-      const p = state.racers[0];
-      return {
-        mode: state.mode, dist: Math.round(p.dist), x: +p.x.toFixed(2),
-        speed: Math.round(p.speed), position: p.position, item: p.item,
-        lap: Math.min(TOTAL_LAPS, Math.floor(p.dist / state.track.lapLength) + 1),
-        raceTime: +state.raceTime.toFixed(1), bestLap: state.bestLap,
-        racers: state.racers.map((r) => ({ name: r.name, dist: Math.round(r.dist), pos: r.position })),
-      };
-    },
-  };
+  autoInit();
 }
